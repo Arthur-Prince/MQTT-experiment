@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ========= Helpers =========
+
+# Retorna todos os PIDs descendentes (inclui o próprio root)
+list_descendants() {
+  local root="$1"
+  local queue=("$root")
+  local all=()
+  local cur
+  while ((${#queue[@]})); do
+    cur="${queue[0]}"; queue=("${queue[@]:1}")
+    all+=("$cur")
+    # filhos diretos do 'cur'
+    while IFS= read -r child; do
+      [[ -n "$child" ]] && queue+=("$child")
+    done < <(ps -o pid= --ppid "$cur" 2>/dev/null | awk '{print $1}')
+  done
+  printf '%s\n' "${all[@]}"
+}
+
+# Mata um processo e toda a árvore (TERM -> grace -> KILL)
+kill_tree() {
+  local root="$1" grace="${2:-0.4}"
+  mapfile -t pids < <(list_descendants "$root" | tac) || true  # tac: mata folhas primeiro
+  if ((${#pids[@]})); then
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    sleep "$grace"
+    # ainda vivos?
+    local still=()
+    for p in "${pids[@]}"; do
+      kill -0 "$p" 2>/dev/null && still+=("$p")
+    done
+    ((${#still[@]})) && kill -KILL "${still[@]}" 2>/dev/null || true
+  fi
+}
+
+# Decide interface
+resolve_iface() {
+  if [[ "${1:-}" == "local" ]]; then
+    echo "lo"
+  else
+    echo "${IFACE:-eth0}"
+  fi
+}
+
+# ========= Bench interativo =========
+
+# Fluxo:
+#  1) Sobe broker
+#  2) Inicia coletores (cpu.csv, net.csv)
+#  3) Espera ENTER (ou Ctrl+C)
+#  4) Finaliza coletores e broker (pai + filhos) e gera summary.csv
+run_bench_interactive() {
+  local label="$1"          # ex.: 0-broker | 100-broker | 1000-broker
+  local broker_cmd="$2"     # ex.: "mosquitto -p 1883 -v" ou "./broker 1883"
+  local iface="${3:-$(resolve_iface)}"
+  local RUN_SECONDS="${RUN_SECONDS:-90}"
+
+  local PORT="${PORT:-1883}"
+  local SAMPLE_SEC="${SAMPLE_SEC:-1}"
+  local NICE="${NICE:-19}"
+  local PIN_CPU="${PIN_CPU:-}"
+  local RESULTS_DIR="${RESULTS_DIR:-./results}"
+
+  command -v ifstat >/dev/null || { echo "precisa de ifstat (sudo apt-get install -y ifstat)"; exit 1; }
+
+  local ts out
+  ts="$(date +%Y%m%d_%H%M%S)"
+  out="$RESULTS_DIR/${ts}-${label}"
+  mkdir -p "$out"
+
+  {
+    echo "timestamp=$(date -Is)"
+    echo "label=$label"
+    echo "iface=$iface"
+    echo "port=$PORT"
+    echo "broker_cmd=$broker_cmd"
+    echo "run_seconds=$RUN_SECONDS"
+    uname -a | sed 's/^/kernel= /'
+    lscpu 2>/dev/null | sed 's/^/lscpu: /' || true
+  } > "$out/env.txt"
+
+  echo "==> Iniciando broker: $broker_cmd"
+  if [[ -n "$PIN_CPU" ]]; then
+    bash -lc "exec nice -n $NICE taskset -c $PIN_CPU $broker_cmd" >"$out/broker.log" 2>&1 &
+  else
+    bash -lc "exec nice -n $NICE $broker_cmd" >"$out/broker.log" 2>&1 &
+  fi
+  local BROKER_PID=$!
+  echo "$BROKER_PID" > "$out/broker.pid"
+
+  # Espera porta abrir (até 5s)
+  for _ in {1..50}; do
+    ss -ltn "sport = :$PORT" | grep -q ":$PORT" && break
+    sleep 0.1
+  done
+
+  echo "ts,cpu_usr,cpu_sys,cpu_total" > "$out/cpu.csv"
+  echo "ts,rx_kBps,tx_kBps"           > "$out/net.csv"
+
+  local start_ts; start_ts=$(date +%s)
+  echo "$start_ts" > "$out/run_started_at.txt"
+
+  # CPU
+  (
+    export LC_ALL=C
+    local end_at=$(( start_ts + RUN_SECONDS ))
+    while : ; do
+      local now=$(date +%s)
+      (( now >= end_at )) && break
+      mapfile -t pids < <(list_descendants "$BROKER_PID")
+      local cpu_total="0"
+      if ((${#pids[@]})); then
+        local pid_list; pid_list=$(IFS=,; echo "${pids[*]}")
+        cpu_total=$(ps -o %cpu= -p "$pid_list" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+        [[ -z "${cpu_total:-}" ]] && cpu_total="0"
+      fi
+      echo "$now,0,0,$cpu_total"
+      sleep "$SAMPLE_SEC"
+    done
+  ) >> "$out/cpu.csv" &
+  local PID_CPU_LOOP=$!
+
+  # Rede (interface inteira)
+  LC_ALL=C ifstat -i "$iface" "$SAMPLE_SEC" \
+  | awk -v OFS=',' -v out="$out/net.csv" -v till=$((start_ts + RUN_SECONDS)) '
+      /^[[:space:]]*[0-9.]+[[:space:]]+[0-9.]+[[:space:]]*$/ {
+        cmd="date +%s"; cmd | getline now; close(cmd);
+        if (now >= till) { exit 0 }
+        print now, $1, $2 >> out; fflush(out)
+      }' &
+  local PID_IFSTAT=$!
+
+  # Espera a janela acabar
+  sleep "$RUN_SECONDS"
+
+  # Marca fim e encerra
+  local ended_ts; ended_ts=$(date +%s)
+  echo "$ended_ts" > "$out/run_ended_at.txt"
+
+  kill "$PID_CPU_LOOP" "$PID_IFSTAT" 2>/dev/null || true
+  wait "$PID_CPU_LOOP" "$PID_IFSTAT" 2>/dev/null || true
+
+  # Mata broker + filhos
+  kill_tree "$BROKER_PID" 0.4
+
+  # summary.csv
+  {
+    set +e
+    read cpu_avg cpu_max cpu_min < <(
+      awk -F, 'NR>1{n++; s+=$4; if(n==1||$4>max)max=$4; if(n==1||$4<min)min=$4}
+               END{ if(n) printf "%.3f %.3f %.3f", s/n, max, min; else print "NA NA NA" }' "$out/cpu.csv" 2>/dev/null
+    )
+    read rx_avg rx_max rx_min < <(
+      awk -F, 'NR>1{n++; s+=$2; if(n==1||$2>max)max=$2; if(n==1||$2<min)min=$2}
+               END{ if(n) printf "%.3f %.3f %.3f", s/n, max, min; else print "NA NA NA" }' "$out/net.csv" 2>/dev/null
+    )
+    read tx_avg tx_max tx_min < <(
+      awk -F, 'NR>1{n++; s+=$3; if(n==1||$3>max)max=$3; if(n==1||$3<min)min=$3}
+               END{ if(n) printf "%.3f %.3f %.3f", s/n, max, min; else print "NA NA NA" }' "$out/net.csv" 2>/dev/null
+    )
+    set -e
+    {
+      echo "run_started_at,$start_ts"
+      echo "run_ended_at,$ended_ts"
+      echo "end_reason,fixed_window"
+      echo "cpu_total_avg,${cpu_avg:-NA}"
+      echo "cpu_total_max,${cpu_max:-NA}"
+      echo "cpu_total_min,${cpu_min:-NA}"
+      echo "rx_kBps_avg,${rx_avg:-NA}"
+      echo "rx_kBps_max,${rx_max:-NA}"
+      echo "rx_kBps_min,${rx_min:-NA}"
+      echo "tx_kBps_avg,${tx_avg:-NA}"
+      echo "tx_kBps_max,${tx_max:-NA}"
+      echo "tx_kBps_min,${tx_min:-NA}"
+    } > "$out/summary.csv"
+  }
+
+  echo "✅ Resultados em: $out"
+  echo "   (env.txt, broker.log, cpu.csv, net.csv, summary.csv)"
+}
+
+# Retrocompatibilidade: se alguém ainda chamar run_bench, redireciona
+run_bench() { run_bench_interactive "$@"; }
