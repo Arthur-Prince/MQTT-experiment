@@ -172,48 +172,66 @@ run_bench_interactive() {
     local ncpu
     ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
 
-    local prev_user=0 prev_sys=0 prev_tot=0 prev_ts=$(date +%s%N)
-    if (( have_cg )); then
-      read prev_user prev_sys prev_tot < <(cg_read "$cgdir")
-    fi
+    # semente inicial ANTES do while: leia counters e durma 1 período
+    # semente inicial ANTES do while: leia counters e durma 1 período
+read prev_user prev_sys prev_tot < <(cg_read "$cgdir")
+# prev_ts não vai ser usado se fixarmos wall
+sleep "$SAMPLE_SEC"
 
-    while : ; do
-      local now_s=$(date +%s)
-      (( now_s >= end_at )) && break
+# -> NOVO: escolha de escala e uso de wall fixo
+: "${SCALE:=top}"          # 'top' = 100% == 1 vCPU (igual monitor)
+: "${USE_FIXED_WALL:=1}"   # 1 = usa SAMPLE_SEC como 'wall'
 
-      if (( have_cg )); then
-        local cur_user cur_sys cur_tot cur_ts
-        read cur_user cur_sys cur_tot < <(cg_read "$cgdir")
-        cur_ts=$(date +%s%N)
+while : ; do
+  local now_s=$(date +%s)
+  (( now_s >= end_at )) && break
 
-        local du=$(( cur_user - prev_user ))
-        local ds=$(( cur_sys  - prev_sys  ))
-        local dt=$(( cur_tot  - prev_tot  ))
-        local wall
-        wall=$(awk -v a="$cur_ts" -v b="$prev_ts" 'BEGIN{printf "%.6f",(a-b)/1e9}')
+  # leitura atual
+  local cur_user cur_sys cur_tot
+  read cur_user cur_sys cur_tot < <(cg_read "$cgdir")
 
-        local pc_user pc_sys pc_tot
-        pc_user=$(awk -v x="$du" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
-        pc_sys=$(awk  -v x="$ds" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
-        pc_tot=$(awk  -v x="$dt" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+  # deltas (µs)
+  local du=$(( cur_user - prev_user ))
+  local ds=$(( cur_sys  - prev_sys  ))
+  local dt=$(( cur_tot  - prev_tot  ))
 
-        echo "$now_s,$pc_user,$pc_sys,$pc_tot"
+  # -> NOVO: parede (segundos)
+  local wall
+  if [[ "$USE_FIXED_WALL" == "1" ]]; then
+    wall="$SAMPLE_SEC"
+  else
+    # fallback monotônico, se quiser comparar
+    local cur_wall prev_ts
+    cur_wall=$(cut -d' ' -f1 /proc/uptime)
+    wall=$(awk -v a="$cur_wall" -v b="${prev_ts:-$cur_wall}" 'BEGIN{printf "%.6f",(a-b)}')
+    wall=$(awk -v w="$wall" -v s="$SAMPLE_SEC" 'BEGIN{printf "%.6f",(w>0.01?w:s)}')
+    prev_ts="$cur_wall"
+  fi
 
-        prev_user=$cur_user; prev_sys=$cur_sys; prev_tot=$cur_tot; prev_ts=$cur_ts
-      else
-        # fallback: usa ps
-        mapfile -t pids < <(list_descendants "$BROKER_PID")
-        local cpu_total="0"
-        if ((${#pids[@]})); then
-          local pid_list; pid_list=$(IFS=,; echo "${pids[*]}")
-          cpu_total=$(ps -o %cpu= -p "$pid_list" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-          [[ -z "${cpu_total:-}" ]] && cpu_total="0"
-        fi
-        echo "$now_s,0,0,$cpu_total"
-      fi
+  # %CPU
+  local pc_user pc_sys pc_tot
+  if [[ "$SCALE" == "top" ]]; then
+    # estilo top/monitor: 100% = 1 vCPU cheia
+    pc_user=$(awk -v x="$du" -v w="$wall" 'BEGIN{printf "%.3f", (x/1e6)/w*100}')
+    pc_sys=$(awk  -v x="$ds" -v w="$wall" 'BEGIN{printf "%.3f", (x/1e6)/w*100}')
+    pc_tot=$(awk  -v x="$dt" -v w="$wall" 'BEGIN{printf "%.3f", (x/1e6)/w*100}')
+  else
+    # % da máquina inteira: 100% = todas as vCPUs cheias
+    local ncpu
+    ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+    pc_user=$(awk -v x="$du" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+    pc_sys=$(awk  -v x="$ds" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+    pc_tot=$(awk  -v x="$dt" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+  fi
 
-      sleep "$SAMPLE_SEC"
-    done
+  echo "$now_s,$pc_user,$pc_sys,$pc_tot"
+
+  # atualiza estado
+  prev_user=$cur_user; prev_sys=$cur_sys; prev_tot=$cur_tot
+
+  sleep "$SAMPLE_SEC"
+done
+
   ) >> "$out/cpu.csv" &
   local PID_CPU_LOOP=$!
 

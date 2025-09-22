@@ -8,7 +8,7 @@ RESULTS_DIR="${ROOT_DIR}/results"
 # CONFIGURAÇÃO CENTRAL
 # Altere aqui apenas!
 # ===========================
-export BROKER_HOST="18.231.1.79"
+export BROKER_HOST="18.231.255.108"
 export BROKER_PORT="1883"
 export TOPIC="experimento"
 
