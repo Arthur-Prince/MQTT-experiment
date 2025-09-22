@@ -38,12 +38,31 @@ kill_tree() {
 
 # Decide interface
 resolve_iface() {
+  # se pediram "local", use loopback
   if [[ "${1:-}" == "local" ]]; then
     echo "lo"
-  else
-    echo "${IFACE:-eth0}"
+    return
   fi
+
+  # se IFACE estiver setada, respeite
+  if [[ -n "${IFACE:-}" ]]; then
+    echo "$IFACE"
+    return
+  fi
+
+  # tenta detectar a interface de saída (default route)
+  local dev=""
+  dev="$(ip -o route get 1.1.1.1 2>/dev/null \
+        | awk '{for(i=1;i<=NF;i++) if ($i=="dev"){print $(i+1); exit}}')"
+  if [[ -n "$dev" ]]; then
+    echo "$dev"
+    return
+  fi
+
+  # fallback antigo
+  echo "eth0"
 }
+
 
 # ========= Bench interativo =========
 
@@ -82,12 +101,31 @@ run_bench_interactive() {
     lscpu 2>/dev/null | sed 's/^/lscpu: /' || true
   } > "$out/env.txt"
 
+  # Se o comando começa com "mosquitto", decida de onde virá a config
+  if [[ "$broker_cmd" =~ ^mosquitto ]]; then
+    if [[ "${USE_SYSTEM_MOSQ:-1}" == "1" && -r /etc/mosquitto/mosquitto.conf ]]; then
+      # Usa a config do sistema
+      broker_cmd="mosquitto -c /etc/mosquitto/mosquitto.conf -v"
+    else
+      # Fallback: expõe na rede sem criar arquivo (inline)
+      broker_cmd="mosquitto -v -c <(printf '%s\n' \
+        "listener $PORT 0.0.0.0" \
+        "allow_anonymous true" \
+        "persistence false" \
+        "log_type all" \
+      )"
+    fi
+  fi
+
+
   echo "==> Iniciando broker: $broker_cmd"
+
   if [[ -n "$PIN_CPU" ]]; then
     bash -lc "exec nice -n $NICE taskset -c $PIN_CPU $broker_cmd" >"$out/broker.log" 2>&1 &
   else
     bash -lc "exec nice -n $NICE $broker_cmd" >"$out/broker.log" 2>&1 &
   fi
+
   local BROKER_PID=$!
   echo "$BROKER_PID" > "$out/broker.pid"
 

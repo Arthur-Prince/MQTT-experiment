@@ -9,7 +9,7 @@ activate_venv
 RUN_DIR="$(mk_run_dir)"
 export RUN_DIR
 
-wait_port "${BROKER_PORT:-1883}" 10
+# wait_port "${BROKER_PORT:-1883}" 10
 
 N_MSGS=300
 RATE=5
@@ -32,7 +32,7 @@ for spec in "${PROCS_SPECS[@]}"; do
 done
 
 
-sleep 10
+sleep 20
 python "${ROOT_DIR}/mqtt_pub.py" --n-msgs "${N_MSGS}" --rate "${RATE}" --payload-bytes "${PAYLOAD}" --outdir "${RUN_DIR}" --run-id "1000"
 
 for p in "${pids[@]}"; do wait "$p"; done
