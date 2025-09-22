@@ -141,21 +141,77 @@ run_bench_interactive() {
   local start_ts; start_ts=$(date +%s)
   echo "$start_ts" > "$out/run_started_at.txt"
 
-  # CPU
+  # CPU (preferir cgroup v2; fallback para ps)
   (
     export LC_ALL=C
     local end_at=$(( start_ts + RUN_SECONDS ))
-    while : ; do
-      local now=$(date +%s)
-      (( now >= end_at )) && break
-      mapfile -t pids < <(list_descendants "$BROKER_PID")
-      local cpu_total="0"
-      if ((${#pids[@]})); then
-        local pid_list; pid_list=$(IFS=,; echo "${pids[*]}")
-        cpu_total=$(ps -o %cpu= -p "$pid_list" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-        [[ -z "${cpu_total:-}" ]] && cpu_total="0"
+
+    # Descobre o caminho do cgroup do broker (v2)
+    local cgrel
+    cgrel="$(awk -F: '{print $3}' "/proc/$BROKER_PID/cgroup" 2>/dev/null | head -n1)"
+    local cgdir="/sys/fs/cgroup${cgrel:-/}"
+
+    # função: lê campos do cpu.stat (v2)
+    cg_read() {
+      local f="$1/cpu.stat"
+      local u s t
+      u=$(awk '$1=="user_usec"{print $2}' "$f" 2>/dev/null)
+      s=$(awk '$1=="system_usec"{print $2}' "$f" 2>/dev/null)
+      if [[ -z "$u" && -z "$s" ]]; then
+        t=$(awk '$1=="usage_usec"{print $2}' "$f" 2>/dev/null)
+        echo "0 0 ${t:-0}"
+      else
+        t=$(( (${u:-0}) + (${s:-0}) ))
+        echo "${u:-0} ${s:-0} $t"
       fi
-      echo "$now,0,0,$cpu_total"
+    }
+
+    local have_cg=0
+    [[ -r "$cgdir/cpu.stat" ]] && have_cg=1
+
+    local ncpu
+    ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+
+    local prev_user=0 prev_sys=0 prev_tot=0 prev_ts=$(date +%s%N)
+    if (( have_cg )); then
+      read prev_user prev_sys prev_tot < <(cg_read "$cgdir")
+    fi
+
+    while : ; do
+      local now_s=$(date +%s)
+      (( now_s >= end_at )) && break
+
+      if (( have_cg )); then
+        local cur_user cur_sys cur_tot cur_ts
+        read cur_user cur_sys cur_tot < <(cg_read "$cgdir")
+        cur_ts=$(date +%s%N)
+
+        local du=$(( cur_user - prev_user ))
+        local ds=$(( cur_sys  - prev_sys  ))
+        local dt=$(( cur_tot  - prev_tot  ))
+        local wall
+        wall=$(awk -v a="$cur_ts" -v b="$prev_ts" 'BEGIN{printf "%.6f",(a-b)/1e9}')
+
+        local pc_user pc_sys pc_tot
+        pc_user=$(awk -v x="$du" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+        pc_sys=$(awk  -v x="$ds" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+        pc_tot=$(awk  -v x="$dt" -v w="$wall" -v n="$ncpu" 'BEGIN{printf "%.3f", (x/1e6)/(w*n)*100}')
+
+        echo "$now_s,$pc_user,$pc_sys,$pc_tot"
+
+        prev_user=$cur_user; prev_sys=$cur_sys; prev_tot=$cur_tot; prev_ts=$cur_ts
+      else
+        # fallback: usa ps
+        mapfile -t pids < <(list_descendants "$BROKER_PID")
+        local cpu_total="0"
+        if ((${#pids[@]})); then
+          local pid_list; pid_list=$(IFS=,; echo "${pids[*]}")
+          cpu_total=$(ps -o %cpu= -p "$pid_list" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+          [[ -z "${cpu_total:-}" ]] && cpu_total="0"
+        fi
+        echo "$now_s,0,0,$cpu_total"
+      fi
+
       sleep "$SAMPLE_SEC"
     done
   ) >> "$out/cpu.csv" &
