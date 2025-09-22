@@ -1,0 +1,12 @@
+{
+  "run_id": "100",
+  "topic": "experimento",
+  "host": "18.231.255.108",
+  "port": 1883,
+  "n_msgs": 3000,
+  "payload_bytes": 100,
+  "target_rate_msgs_per_s": 50.0,
+  "duration_s": 60.000104245999864,
+  "actual_rate_msgs_per_s": 49.99991312848438,
+  "sent": 3000
+}

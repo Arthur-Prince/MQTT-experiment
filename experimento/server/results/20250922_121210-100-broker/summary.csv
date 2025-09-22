@@ -1,0 +1,12 @@
+run_started_at,1758543131
+run_ended_at,1758543221
+end_reason,fixed_window
+cpu_total_avg,11.703
+cpu_total_max,18.693
+cpu_total_min,1.318
+rx_kBps_avg,33.977
+rx_kBps_max,115.940
+rx_kBps_min,0.000
+tx_kBps_avg,361.470
+tx_kBps_max,765.800
+tx_kBps_min,0.000
